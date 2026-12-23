@@ -17,6 +17,16 @@ constexpr qsizetype TILE_UPDATE_HEADER_SIZE = 10;
 constexpr qsizetype TILE_UPDATE_COMMIT_SIZE = 3;
 constexpr qsizetype TILE_PACKET_HEADER_SIZE = 9;
 constexpr int TILE_UPDATE_FULL_FRAME_THRESHOLD_PERCENT = 80;
+// longest the panel may go quiet while it takes in or draws a frame
+constexpr int USB_FRAME_PROGRESS_TIMEOUT_MS = 5000;
+// after this many failed frames in a row, leave USB alone for a while so frames go over BLE
+constexpr int USB_MAX_FAILED_FRAMES = 2;
+constexpr int USB_FAILED_RETRY_MS = 60000;
+// Drawing a JPEG takes the panel at least 0.4s longer than drawing tiles, enough to send this much
+// more data. The panel can take up to 512 KB in one go.
+constexpr qsizetype USB_TILE_EXTRA_BYTES = 128 * 1024;
+constexpr qsizetype USB_MAX_TILE_BYTES = 512 * 1024;
+constexpr qsizetype USB_TILE_RECORD_SIZE = 2 + LCD_TILE_SIZE * LCD_TILE_SIZE * 2;
 
 void appendUint16(QByteArray &bytes, quint16 value)
 {
@@ -34,6 +44,56 @@ quint32 crc32(const QByteArray &bytes)
         }
     }
     return ~crc;
+}
+
+// Finds the tiles that differ between two frames. Returns false if they can't be compared or more
+// than maxTiles changed.
+bool findChangedTiles(const PanelFrame &previousFrame, const PanelFrame &frame, qsizetype maxTiles,
+                      QVector<quint16> &changedTiles)
+{
+    if (frame.encoding != PanelFrame::Encoding::Jpeg ||
+        previousFrame.encoding != PanelFrame::Encoding::Jpeg ||
+        frame.width != previousFrame.width || frame.height != previousFrame.height ||
+        frame.width % LCD_TILE_SIZE != 0 || frame.height % LCD_TILE_SIZE != 0 ||
+        frame.rgb565.size() != static_cast<qsizetype>(frame.width) * frame.height * 2 ||
+        previousFrame.rgb565.size() != frame.rgb565.size()) {
+        return false;
+    }
+    const char *current = frame.rgb565.constData();
+    const char *previous = previousFrame.rgb565.constData();
+    const qsizetype rowBytes = static_cast<qsizetype>(frame.width) * 2;
+    const int tileColumns = frame.width / LCD_TILE_SIZE;
+    for (int y = 0; y < frame.height; y += LCD_TILE_SIZE) {
+        for (int x = 0; x < frame.width; x += LCD_TILE_SIZE) {
+            bool changed = false;
+            for (int row = 0; row < LCD_TILE_SIZE && !changed; ++row) {
+                const qsizetype offset = static_cast<qsizetype>(y + row) * rowBytes +
+                                         static_cast<qsizetype>(x) * 2;
+                changed = std::memcmp(current + offset, previous + offset, LCD_TILE_SIZE * 2) != 0;
+            }
+            if (!changed) {
+                continue;
+            }
+            if (changedTiles.size() >= maxTiles) {
+                return false;
+            }
+            changedTiles.append(static_cast<quint16>((y / LCD_TILE_SIZE) * tileColumns +
+                                                     x / LCD_TILE_SIZE));
+        }
+    }
+    return true;
+}
+
+void appendTilePixels(QByteArray &bytes, const PanelFrame &frame, quint16 tileIndex)
+{
+    const int tileColumns = frame.width / LCD_TILE_SIZE;
+    const qsizetype rowBytes = static_cast<qsizetype>(frame.width) * 2;
+    const qsizetype start =
+        static_cast<qsizetype>(tileIndex / tileColumns) * LCD_TILE_SIZE * rowBytes +
+        static_cast<qsizetype>(tileIndex % tileColumns) * LCD_TILE_SIZE * 2;
+    for (int row = 0; row < LCD_TILE_SIZE; ++row) {
+        bytes.append(frame.rgb565.constData() + start + row * rowBytes, LCD_TILE_SIZE * 2);
+    }
 }
 
 bool isEsp32SerialPort(const QSerialPortInfo &port)
@@ -151,50 +211,23 @@ void BleFrameTransport::enqueueFrame(const PanelFrame &frame)
 
 bool BleFrameTransport::enqueueTileUpdate(const PanelFrame &frame)
 {
-    if (!m_tileUpdatesSupported || frame.encoding != PanelFrame::Encoding::Jpeg ||
-        !m_hasDisplayedFrame ||
-        m_displayedFrame.encoding != PanelFrame::Encoding::Jpeg ||
-        frame.width != m_displayedFrame.width || frame.height != m_displayedFrame.height ||
-        frame.rgb565.size() != static_cast<qsizetype>(frame.width) * frame.height * 2 ||
-        m_displayedFrame.rgb565.size() != frame.rgb565.size()) {
+    if (!m_tileUpdatesSupported || !m_hasDisplayedFrame) {
         return false;
     }
-
-    const auto *current = reinterpret_cast<const unsigned char *>(frame.rgb565.constData());
-    const auto *previous =
-        reinterpret_cast<const unsigned char *>(m_displayedFrame.rgb565.constData());
-    const qsizetype rowBytes = static_cast<qsizetype>(frame.width) * 2;
-    if (frame.width % LCD_TILE_SIZE != 0 || frame.height % LCD_TILE_SIZE != 0) {
+    constexpr qsizetype tilePacketSize =
+        TILE_PACKET_HEADER_SIZE + LCD_TILE_SIZE * LCD_TILE_SIZE * 2;
+    constexpr qsizetype overhead = TILE_UPDATE_HEADER_SIZE + TILE_UPDATE_COMMIT_SIZE;
+    // stay below the threshold, otherwise the full frame is the better deal
+    const qsizetype maxBytes =
+        (frame.bytes.size() * TILE_UPDATE_FULL_FRAME_THRESHOLD_PERCENT - 1) / 100;
+    QVector<quint16> changedTiles;
+    if (!findChangedTiles(m_displayedFrame, frame,
+                          qMax<qsizetype>(0, maxBytes - overhead) / tilePacketSize,
+                          changedTiles)) {
         return false;
     }
     const int tileColumns = frame.width / LCD_TILE_SIZE;
-    QVector<quint16> changedTiles;
-    qsizetype tileUpdateBytes = TILE_UPDATE_HEADER_SIZE + TILE_UPDATE_COMMIT_SIZE;
-    for (int y = 0; y < frame.height; y += LCD_TILE_SIZE) {
-        for (int x = 0; x < frame.width; x += LCD_TILE_SIZE) {
-            const qsizetype xByteOffset = static_cast<qsizetype>(x) * 2;
-            bool changed = false;
-            for (int row = 0; row < LCD_TILE_SIZE; ++row) {
-                const qsizetype offset = static_cast<qsizetype>(y + row) * rowBytes + xByteOffset;
-                if (std::memcmp(current + offset, previous + offset,
-                                LCD_TILE_SIZE * 2) != 0) {
-                    changed = true;
-                    break;
-                }
-            }
-            if (!changed) {
-                continue;
-            }
-            const quint16 tileIndex = static_cast<quint16>(
-                (y / LCD_TILE_SIZE) * tileColumns + x / LCD_TILE_SIZE);
-            changedTiles.append(tileIndex);
-            tileUpdateBytes += TILE_PACKET_HEADER_SIZE + LCD_TILE_SIZE * LCD_TILE_SIZE * 2;
-            if (tileUpdateBytes * 100 >=
-                static_cast<qsizetype>(frame.bytes.size()) * TILE_UPDATE_FULL_FRAME_THRESHOLD_PERCENT) {
-                return false;
-            }
-        }
-    }
+    const qsizetype tileUpdateBytes = overhead + changedTiles.size() * tilePacketSize;
 
     if (changedTiles.isEmpty()) {
         // The rendered pixels are unchanged even if their JPEG encoding differs.
@@ -224,11 +257,7 @@ bool BleFrameTransport::enqueueTileUpdate(const PanelFrame &frame)
         appendUint16(packet, static_cast<quint16>(y));
         packet.append(char(LCD_TILE_SIZE));
         packet.append(char(LCD_TILE_SIZE));
-        for (int row = 0; row < LCD_TILE_SIZE; ++row) {
-            const qsizetype offset = static_cast<qsizetype>(y + row) * rowBytes +
-                                     static_cast<qsizetype>(x) * 2;
-            packet.append(frame.rgb565.constData() + offset, LCD_TILE_SIZE * 2);
-        }
+        appendTilePixels(packet, frame, tileIndex);
         m_packets.enqueue(std::move(packet));
     }
     QByteArray commit;
@@ -334,11 +363,11 @@ void UsbFrameTransport::stop()
     closePort();
     m_candidates.clear();
     m_readBuffer.clear();
-    m_writeBuffer.clear();
-    m_writeOffset = 0;
+    m_sentSize = 0;
     m_inFlight = false;
     m_retryPending = false;
     m_retryCount = 0;
+    m_failedFrames = 0;
     m_hasPendingFrame = false;
     m_pendingFrame = {};
     m_inFlightFrame = {};
@@ -414,7 +443,6 @@ void UsbFrameTransport::tryNextPort()
     }
     connect(m_port, &QSerialPort::readyRead, this, &UsbFrameTransport::handleReadyRead);
     connect(m_port, &QSerialPort::errorOccurred, this, &UsbFrameTransport::handlePortError);
-    connect(m_port, &QSerialPort::bytesWritten, this, &UsbFrameTransport::handleBytesWritten);
     qDebug() << "probing LCD USB port" << info.portName();
     m_readBuffer.clear();
     sendHello();
@@ -426,6 +454,8 @@ void UsbFrameTransport::closePort()
 {
     const bool wasConnected = m_connected;
     m_connected = false;
+    m_hasDisplayedFrame = false;
+    m_displayedFrame = {};
     if (m_port) {
         disconnect(m_port, nullptr, this, nullptr);
         m_port->close();
@@ -440,7 +470,7 @@ void UsbFrameTransport::closePort()
 void UsbFrameTransport::sendHello()
 {
     if (m_port && m_port->isOpen() && !m_connected) {
-        m_port->write("INKTF_USB_HELLO\n");
+        m_port->write("\nINKTF_USB_HELLO\n");
     }
 }
 
@@ -469,18 +499,27 @@ void UsbFrameTransport::processLine(const QByteArray &line)
     static const QByteArray panelPrefix("INKTF_USB_PANEL ");
     const qsizetype panelPrefixIndex = line.indexOf(panelPrefix);
     if (panelPrefixIndex >= 0) {
-        const QByteArray panelNameBytes =
-            line.mid(panelPrefixIndex + panelPrefix.size()).split(' ').first();
-        const QString panelName = QString::fromUtf8(panelNameBytes);
+        const QList<QByteArray> fields =
+            line.mid(panelPrefixIndex + panelPrefix.size()).split(' ');
+        const QString panelName = QString::fromUtf8(fields.first());
         if (panelName != m_expectedPanelName) {
             qDebug() << "USB panel identity mismatch:" << panelName << "expected"
                      << m_expectedPanelName;
             tryNextPort();
             return;
         }
+        if (!fields.contains("chunked")) {
+            // older firmware loses data when a frame is sent in one go
+            qWarning() << "LCD firmware is too old for USB frames, please update it";
+            stop();
+            return;
+        }
         m_probeTimer.stop();
         m_helloTimer.stop();
         m_retryTimer.stop();
+        if (m_connected) {
+            return; // a late reply to one of several hellos
+        }
         m_connected = true;
         qInfo() << "USB frame transport connected to" << panelName;
         emit panelConnectionChanged(true);
@@ -498,6 +537,12 @@ void UsbFrameTransport::processLine(const QByteArray &line)
     if (line.contains("INKTF_USB_PONG")) {
         m_pingResponseTimer.stop();
         emit linkActivity();
+        return;
+    }
+    static const QByteArray readyPrefix("INKTF_USB_READY ");
+    const qsizetype readyPrefixIndex = line.indexOf(readyPrefix);
+    if (readyPrefixIndex >= 0) {
+        sendChunk(line.mid(readyPrefixIndex + readyPrefix.size()).split(' '));
         return;
     }
     static const QByteArray ackPrefix("INKTF_USB_ACK ");
@@ -519,43 +564,67 @@ void UsbFrameTransport::sendFrameNow(const PanelFrame &frame)
         m_hasPendingFrame = true;
         return;
     }
+    // If only part of the picture changed, send just that. The panel draws it far quicker too.
+    QVector<quint16> tiles;
+    const qsizetype maxTiles =
+        qMin(frame.bytes.size() + USB_TILE_EXTRA_BYTES, USB_MAX_TILE_BYTES) / USB_TILE_RECORD_SIZE;
+    const bool sendTiles =
+        m_hasDisplayedFrame && findChangedTiles(m_displayedFrame, frame, maxTiles, tiles);
+    if (sendTiles && tiles.isEmpty()) {
+        return; // already on the panel
+    }
+    if (sendTiles) {
+        m_inFlightPayload.clear();
+        m_inFlightPayload.reserve(tiles.size() * USB_TILE_RECORD_SIZE);
+        for (const quint16 tileIndex : tiles) {
+            appendUint16(m_inFlightPayload, tileIndex);
+            appendTilePixels(m_inFlightPayload, frame, tileIndex);
+        }
+    } else {
+        m_inFlightPayload = frame.bytes;
+    }
     m_pingResponseTimer.stop();
     m_inFlightFrame = frame;
     m_inFlight = true;
     m_inFlightSequence = m_nextSequence++;
-    m_writeOffset = 0;
-    m_writeBuffer = QStringLiteral("INKTF_USB_FRAME %1 %2 %3 %4 %5\n")
-                        .arg(static_cast<qulonglong>(m_inFlightSequence))
-                        .arg(static_cast<qulonglong>(frame.width))
-                        .arg(static_cast<qulonglong>(frame.height))
-                        .arg(static_cast<qulonglong>(frame.bytes.size()))
-                        .arg(static_cast<qulonglong>(crc32(frame.bytes)))
-                        .toLatin1();
-    m_writeBuffer.append(frame.bytes);
-    m_frameTimer.start(45000);
-    qDebug() << "sending LCD JPEG frame over USB" << frame.width << "x" << frame.height
-             << frame.bytes.size() << "bytes";
-    pumpWriteBuffer();
+    m_sentSize = 0;
+    // starts on a new line in case the panel is left with part of an earlier frame
+    const QByteArray header = QStringLiteral("\n%1 %2 %3 %4 %5 %6\n")
+                                  .arg(sendTiles ? QStringLiteral("INKTF_USB_TILES")
+                                                 : QStringLiteral("INKTF_USB_FRAME"))
+                                  .arg(static_cast<qulonglong>(m_inFlightSequence))
+                                  .arg(static_cast<qulonglong>(frame.width))
+                                  .arg(static_cast<qulonglong>(frame.height))
+                                  .arg(static_cast<qulonglong>(m_inFlightPayload.size()))
+                                  .arg(static_cast<qulonglong>(crc32(m_inFlightPayload)))
+                                  .toLatin1();
+    qDebug() << "sending LCD" << (sendTiles ? "tile update" : "JPEG frame") << "over USB"
+             << frame.width << "x" << frame.height << m_inFlightPayload.size() << "bytes";
+    m_frameTimer.start(USB_FRAME_PROGRESS_TIMEOUT_MS);
+    if (m_port->write(header) < 0) {
+        finishFrame(false);
+    }
 }
 
-void UsbFrameTransport::pumpWriteBuffer()
+// The panel can only buffer a few KB, so it asks for the frame piece by piece:
+// "INKTF_USB_READY <sequence> <offset> <length>"
+void UsbFrameTransport::sendChunk(const QList<QByteArray> &request)
 {
-    if (!m_inFlight || !m_port || !m_port->isOpen() ||
-        m_port->bytesToWrite() > 64 * 1024 || m_writeOffset >= m_writeBuffer.size()) {
+    if (request.size() < 3 || !m_inFlight || !m_port ||
+        request.at(0).toUInt() != m_inFlightSequence) {
         return;
     }
-    const qsizetype count = qMin<qsizetype>(16 * 1024, m_writeBuffer.size() - m_writeOffset);
-    const qint64 written = m_port->write(m_writeBuffer.constData() + m_writeOffset, count);
-    if (written < 0) {
+    const qsizetype offset = request.at(1).toLongLong();
+    const qsizetype length = request.at(2).toLongLong();
+    if (offset != m_sentSize || length <= 0 ||
+        length > m_inFlightPayload.size() - offset) {
+        return; // the panel repeats itself if we're slow, this one was already sent
+    }
+    m_sentSize += length;
+    m_frameTimer.start(USB_FRAME_PROGRESS_TIMEOUT_MS);
+    emit linkActivity();
+    if (m_port->write(m_inFlightPayload.constData() + offset, length) != length) {
         finishFrame(false);
-        return;
-    }
-    m_writeOffset += written;
-    if (written == 0) {
-        return;
-    }
-    if (m_writeOffset < m_writeBuffer.size()) {
-        pumpWriteBuffer();
     }
 }
 
@@ -565,21 +634,33 @@ void UsbFrameTransport::finishFrame(bool success)
         return;
     }
     m_frameTimer.stop();
+    m_inFlightPayload.clear();
+    // after a failure we don't know what's on the panel, so the next frame is sent in full
+    m_hasDisplayedFrame = success;
+    m_displayedFrame = success ? m_inFlightFrame : PanelFrame();
     if (!success && m_retryCount == 0 && m_connected) {
         m_retryCount = 1;
         m_inFlight = false;
         m_retryPending = true;
-        m_writeBuffer.clear();
-        m_writeOffset = 0;
         m_retryTimer.start(250);
         return;
     }
     m_inFlight = false;
     m_retryPending = false;
-    m_writeBuffer.clear();
-    m_writeOffset = 0;
     m_inFlightFrame = {};
     m_retryCount = 0;
+    m_failedFrames = success ? 0 : m_failedFrames + 1;
+    if (m_failedFrames >= USB_MAX_FAILED_FRAMES) {
+        qWarning() << "LCD USB frames keep failing, giving USB a rest";
+        m_failedFrames = 0;
+        m_hasPendingFrame = false;
+        m_pendingFrame = {};
+        m_pingTimer.stop();
+        m_pingResponseTimer.stop();
+        m_retryTimer.start(USB_FAILED_RETRY_MS);
+        closePort();
+        return;
+    }
     emit frameFinished(success);
     if (m_hasPendingFrame && m_connected) {
         PanelFrame pending = std::move(m_pendingFrame);
@@ -606,8 +687,6 @@ void UsbFrameTransport::handlePortError(QSerialPort::SerialPortError error)
         m_hasPendingFrame = false;
         m_pendingFrame = {};
         m_inFlightFrame = {};
-        m_writeBuffer.clear();
-        m_writeOffset = 0;
         closePort();
         if (m_ready) {
             m_retryTimer.start(1000);
@@ -630,7 +709,7 @@ void UsbFrameTransport::handleHelloTimer()
 void UsbFrameTransport::handlePingTimer()
 {
     if (m_connected && m_port && !m_inFlight && !m_retryPending && !m_hasPendingFrame) {
-        if (m_port->write("INKTF_USB_PING\n") >= 0) {
+        if (m_port->write("\nINKTF_USB_PING\n") >= 0) {
             m_pingResponseTimer.start(5000);
         }
     }
@@ -649,8 +728,6 @@ void UsbFrameTransport::handlePingResponseTimeout()
     m_hasPendingFrame = false;
     m_inFlightFrame = {};
     m_pendingFrame = {};
-    m_writeBuffer.clear();
-    m_writeOffset = 0;
     closePort();
     if (m_ready) {
         m_retryTimer.start(1000);
@@ -675,9 +752,4 @@ void UsbFrameTransport::handleRetryTimer()
 void UsbFrameTransport::handleFrameTimeout()
 {
     finishFrame(false);
-}
-
-void UsbFrameTransport::handleBytesWritten([[maybe_unused]] qint64 bytes)
-{
-    pumpWriteBuffer();
 }

@@ -74,6 +74,12 @@ Panel::Panel(QObject *parent)
     connect(&m_usbFrameTransport, &UsbFrameTransport::linkActivity, this, [this]() {
         m_lastComms = std::chrono::steady_clock::now();
     });
+    connect(&m_usbFrameTransport, &UsbFrameTransport::frameFinished, this, [this](bool success) {
+        if (!success) {
+            // it never made it to the panel, so send it again even if nothing changes
+            m_hasSentFrame = false;
+        }
+    });
 
     connect(m_state, &PanelState::lcdBacklightOnChanged, this,
             &Panel::sendLcdBacklightState);

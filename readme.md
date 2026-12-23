@@ -97,8 +97,8 @@ eInk breakout, or eInk panel listed above. It uses an ESP32-S3-WROOM-1-N16R8,
 an ST7262 RGB display at 1024×600, and the CH422G I/O expander for LCD reset
 and backlight control. Inkterface renders the complete dashboard on the host as
 a 1024×600 color JPEG; LCD firmware decodes it to RGB565. When connected over
-USB, the LCD-5B receives complete JPEG frames
-over USB CDC serial; the app verifies the USB panel identity against the BLE
+USB, the LCD-5B receives a complete JPEG first and then only the tiles that changed,
+in chunks it asks for over USB CDC serial; the app verifies the USB panel identity against the BLE
 device name before using the faster link. BLE remains responsible for discovery,
 backlight controls, and frame fallback. The Feather receives 648×480 row-major
 1-bit frames over its existing BLE path. Touch input is not needed. Idle

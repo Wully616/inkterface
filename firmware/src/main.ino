@@ -1,6 +1,9 @@
 // vim: foldmethod=marker:foldmarker={{{,}}}
+#include <algorithm>
+#include <cstdarg>
 #include <iomanip>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <cstdio>
 
@@ -321,19 +324,107 @@ struct State { // {{{
     }
 } STATE; // }}}
 
+// BLE callbacks run on the NimBLE host task while loop() draws from its own task. Hold this
+// around anything they share: STATE, DISP_DEBOUNCE, BLE_NAME and the artwork buffers. Release it
+// before MF_DISPLAY.display*(), which can block for a whole panel refresh.
+static std::mutex STATE_LOCK;
+
 #if defined(INKTERFACE_LCD5B)
+// Counts the full-screen frames the host asked to show, and the last one loop() finished with.
+static uint32_t FRAMES_SHOWN = 0;
+static uint32_t FRAMES_DRAWN = 0;
+
+// The host starts sending the next frame as soon as it has asked for the current one to be shown.
+// Starting it before loop() has drawn the current one would cancel that redraw and paste the new
+// tiles onto the picture before it, or overwrite a JPEG that is still being decoded. Call this
+// without holding STATE_LOCK; it gives up after three seconds so a stuck display can't block BLE.
+static void waitForFrameDrawn()
+{ // {{{
+    for (int i = 0; i < 300; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(STATE_LOCK);
+            if (FRAMES_DRAWN == FRAMES_SHOWN) {
+                return;
+            }
+        }
+        delay(10);
+    }
+    Debug.println("gave up waiting for the last frame to be drawn");
+} // }}}
+#endif
+
+#if defined(INKTERFACE_LCD5B)
+// Frames arrive over USB in chunks. The USB driver drops whatever doesn't fit its receive buffer,
+// so the host only sends a chunk after we've asked for it, and we only ask once there's room.
+//   host:  INKTF_USB_FRAME <sequence> <width> <height> <size> <crc32> for a JPEG, or
+//          INKTF_USB_TILES, same fields, for just the tiles that changed since the last frame:
+//          a 16-bit tile index and the tile's RGB565 pixels for each, all little endian
+//   panel: INKTF_USB_READY <sequence> <offset> <length>, host sends those bytes, repeat
+//   panel: INKTF_USB_ACK <sequence> OK|FAIL, once the frame is on the panel
+#define USB_CHUNK_SIZE 4096
+#define USB_RX_BUFFER_SIZE (2 * USB_CHUNK_SIZE)
+#define USB_READY_RESEND_MS 500
+#define USB_CHUNK_TIMEOUT_MS 2000
+#define USB_TILE_RECORD_SIZE (2 + ART_TILE_SIZE * ART_TILE_SIZE * 2)
+
 static char USB_COMMAND_BUFFER[128] = {};
 static size_t USB_COMMAND_LENGTH = 0;
+static uint8_t *USB_FRAME_BUFFER = nullptr;
 static bool USB_RECEIVING_FRAME = false;
+static bool USB_FRAME_IS_TILES = false;
 static uint32_t USB_FRAME_SEQUENCE = 0;
 static uint32_t USB_FRAME_SIZE = 0;
 static uint32_t USB_FRAME_RECEIVED = 0;
 static uint32_t USB_FRAME_CRC = 0;
-static unsigned long USB_FRAME_LAST_BYTE_MS = 0;
-static bool USB_DISCARD_FRAME = false;
+static uint32_t USB_CHUNK_START = 0;
+static uint32_t USB_CHUNK_END = 0;
+static unsigned long USB_CHUNK_REQUEST_MS = 0;
+static unsigned long USB_READY_SENT_MS = 0;
 static bool USB_FRAME_ACK_PENDING = false;
 static uint32_t USB_FRAME_ACK_SEQUENCE = 0;
-static bool USB_FRAME_ACK_SUCCESS = false;
+
+// Log lines may be dropped, replies to the host shouldn't be: retry for a moment if the buffer is
+// full or another task is writing.
+static void usbReply(const char *format, ...)
+{
+    char line[96];
+    va_list args;
+    va_start(args, format);
+    const int length = vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    if (length <= 0 || static_cast<size_t>(length) >= sizeof(line)) {
+        return;
+    }
+    for (int i = 0; i < 50; ++i) {
+        if (Serial.write(reinterpret_cast<const uint8_t *>(line), length) ==
+            static_cast<size_t>(length)) {
+            return;
+        }
+        delay(1);
+    }
+}
+
+static void usbFrameAck(uint32_t sequence, bool success)
+{
+    usbReply("INKTF_USB_ACK %lu %s\n", static_cast<unsigned long>(sequence),
+             success ? "OK" : "FAIL");
+}
+
+static void usbSendReady()
+{
+    USB_READY_SENT_MS = millis();
+    usbReply("INKTF_USB_READY %lu %lu %lu\n", static_cast<unsigned long>(USB_FRAME_SEQUENCE),
+             static_cast<unsigned long>(USB_CHUNK_START),
+             static_cast<unsigned long>(USB_CHUNK_END - USB_CHUNK_START));
+}
+
+static void usbRequestChunk()
+{
+    USB_CHUNK_START = USB_FRAME_RECEIVED;
+    USB_CHUNK_END = std::min<uint32_t>(USB_FRAME_SIZE, USB_CHUNK_START + USB_CHUNK_SIZE);
+    USB_CHUNK_REQUEST_MS = millis();
+    usbSendReady();
+}
 
 static uint32_t usbFrameCrc32(const uint8_t *data, size_t size)
 {
@@ -350,11 +441,16 @@ static uint32_t usbFrameCrc32(const uint8_t *data, size_t size)
 static void processUsbCommand(char *line)
 {
     if (strcmp(line, "INKTF_USB_HELLO") == 0) {
-        Serial.printf("INKTF_USB_PANEL %s\n", BLE_NAME.c_str());
+        std::string name;
+        {
+            std::lock_guard<std::mutex> lock(STATE_LOCK);
+            name = BLE_NAME;
+        }
+        usbReply("INKTF_USB_PANEL %s chunked\n", name.c_str());
         return;
     }
     if (strcmp(line, "INKTF_USB_PING") == 0) {
-        Serial.println("INKTF_USB_PONG");
+        usbReply("INKTF_USB_PONG\n");
         return;
     }
     unsigned long sequence = 0;
@@ -362,75 +458,103 @@ static void processUsbCommand(char *line)
     unsigned long height = 0;
     unsigned long size = 0;
     unsigned long crc = 0;
-    if (std::sscanf(line, "INKTF_USB_FRAME %lu %lu %lu %lu %lu", &sequence, &width, &height,
-                    &size, &crc) != 5) {
+    const bool tiles = strncmp(line, "INKTF_USB_TILES ", 16) == 0;
+    if (!tiles && strncmp(line, "INKTF_USB_FRAME ", 16) != 0) {
         return;
+    }
+    if (std::sscanf(line + 16, "%lu %lu %lu %lu %lu", &sequence, &width, &height, &size, &crc) !=
+        5) {
+        return;
+    }
+    if (USB_FRAME_BUFFER == nullptr) {
+        USB_FRAME_BUFFER = static_cast<uint8_t *>(ps_malloc(ART_JPEG_MAX_SIZE));
     }
     if (width != LCD5B_WIDTH || height != LCD5B_HEIGHT || size == 0 ||
-        size > ART_JPEG_MAX_SIZE || USB_FRAME_ACK_PENDING) {
-        Serial.printf("INKTF_USB_ACK %lu FAIL\n", sequence);
+        size > ART_JPEG_MAX_SIZE || USB_FRAME_ACK_PENDING || USB_FRAME_BUFFER == nullptr) {
+        usbFrameAck(sequence, false);
         return;
-    }
-    if (ART_JPEG_BUFFER == nullptr) {
-        ART_JPEG_BUFFER = static_cast<uint8_t *>(ps_malloc(ART_JPEG_MAX_SIZE));
     }
     USB_FRAME_SEQUENCE = static_cast<uint32_t>(sequence);
     USB_FRAME_SIZE = static_cast<uint32_t>(size);
     USB_FRAME_CRC = static_cast<uint32_t>(crc);
     USB_FRAME_RECEIVED = 0;
-    USB_FRAME_LAST_BYTE_MS = millis();
-    USB_DISCARD_FRAME = ART_JPEG_BUFFER == nullptr;
-    STATE.artPatchReceiving = true;
+    USB_FRAME_IS_TILES = tiles;
     USB_RECEIVING_FRAME = true;
+    usbRequestChunk();
+}
+
+// Puts the received tiles on top of what's on the panel now. Fails if that isn't the host's last
+// frame, the host then sends a full one.
+static bool applyUsbTiles()
+{
+    if (USB_FRAME_SIZE % USB_TILE_RECORD_SIZE != 0 || !STATE.artMode ||
+        (!STATE.artJpegMode && !STATE.artPatchMode) || FRAMES_SHOWN != FRAMES_DRAWN ||
+        !artPatchBufferReady() ||
+        !MF_DISPLAY.copyFrontBufferTo(ART_PATCH_BUFFER,
+                                      static_cast<size_t>(LCD5B_WIDTH) * LCD5B_HEIGHT)) {
+        return false;
+    }
+    for (uint32_t offset = 0; offset < USB_FRAME_SIZE; offset += USB_TILE_RECORD_SIZE) {
+        const uint8_t *record = USB_FRAME_BUFFER + offset;
+        const size_t index = record[0] | (record[1] << 8);
+        if (index >= ART_TILE_COUNT) {
+            return false;
+        }
+        uint16_t *destination = ART_PATCH_BUFFER +
+            (index / ART_TILE_COLUMNS) * ART_TILE_SIZE * LCD5B_WIDTH +
+            (index % ART_TILE_COLUMNS) * ART_TILE_SIZE;
+        for (uint8_t row = 0; row < ART_TILE_SIZE; ++row) {
+            memcpy(destination + static_cast<size_t>(row) * LCD5B_WIDTH,
+                   record + 2 + static_cast<size_t>(row) * ART_TILE_SIZE * 2, ART_TILE_SIZE * 2);
+        }
+    }
+    return true;
+}
+
+static void finishUsbFrame()
+{
+    USB_RECEIVING_FRAME = false;
+    if (usbFrameCrc32(USB_FRAME_BUFFER, USB_FRAME_SIZE) != USB_FRAME_CRC) {
+        usbFrameAck(USB_FRAME_SEQUENCE, false);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(STATE_LOCK);
+    // loop() is the only one drawing from these buffers and it's busy here, but a frame may be
+    // halfway in over BLE: drop that one, its buffer now holds ours.
+    if (USB_FRAME_IS_TILES) {
+        STATE.artPatchReceiving = false;
+        if (!applyUsbTiles()) {
+            usbFrameAck(USB_FRAME_SEQUENCE, false);
+            return;
+        }
+    } else {
+        std::swap(ART_JPEG_BUFFER, USB_FRAME_BUFFER);
+        ART_JPEG_EXPECTED_SIZE = 0;
+        ART_JPEG_RECEIVED_SIZE = 0;
+        STATE.artJpegSize = USB_FRAME_SIZE;
+    }
+    STATE.artWidth = LCD5B_WIDTH;
+    STATE.artHeight = LCD5B_HEIGHT;
+    STATE.artJpegMode = !USB_FRAME_IS_TILES;
+    STATE.artPatchMode = USB_FRAME_IS_TILES;
+    STATE.artPatchReceiving = false;
+    STATE.artMode = true;
+    USB_FRAME_ACK_SEQUENCE = USB_FRAME_SEQUENCE;
+    USB_FRAME_ACK_PENDING = true;
+    ++FRAMES_SHOWN;
+    DISP_DEBOUNCE = 1;
 }
 
 static void pollUsbFrameTransport()
 {
     while (Serial.available() > 0) {
         if (USB_RECEIVING_FRAME) {
-            uint32_t bytesToRead = static_cast<uint32_t>(Serial.available());
-            const uint32_t remaining = USB_FRAME_SIZE - USB_FRAME_RECEIVED;
-            if (bytesToRead > remaining) {
-                bytesToRead = remaining;
-            }
-            uint32_t bytesRead = 0;
-            while (bytesRead < bytesToRead) {
-                const int value = Serial.read();
-                if (value < 0) {
-                    break;
-                }
-                if (!USB_DISCARD_FRAME) {
-                    ART_JPEG_BUFFER[USB_FRAME_RECEIVED] = static_cast<uint8_t>(value);
-                }
-                ++USB_FRAME_RECEIVED;
-                ++bytesRead;
-            }
-            if (bytesRead > 0) {
-                USB_FRAME_LAST_BYTE_MS = millis();
-            }
+            USB_FRAME_RECEIVED += Serial.read(USB_FRAME_BUFFER + USB_FRAME_RECEIVED,
+                                              USB_CHUNK_END - USB_FRAME_RECEIVED);
             if (USB_FRAME_RECEIVED == USB_FRAME_SIZE) {
-                USB_RECEIVING_FRAME = false;
-                if (!USB_DISCARD_FRAME &&
-                    usbFrameCrc32(ART_JPEG_BUFFER, USB_FRAME_SIZE) == USB_FRAME_CRC) {
-                    STATE.artWidth = LCD5B_WIDTH;
-                    STATE.artHeight = LCD5B_HEIGHT;
-                    STATE.artJpegSize = USB_FRAME_SIZE;
-                    STATE.artJpegMode = true;
-                    STATE.artPatchMode = false;
-                    STATE.artPatchReceiving = false;
-                    STATE.artMode = true;
-                    USB_FRAME_ACK_SEQUENCE = USB_FRAME_SEQUENCE;
-                    USB_FRAME_ACK_SUCCESS = false;
-                    USB_FRAME_ACK_PENDING = true;
-                    DISP_DEBOUNCE = 100;
-                } else {
-                    STATE.artPatchReceiving = false;
-                    Serial.printf("INKTF_USB_ACK %lu FAIL\n",
-                                  static_cast<unsigned long>(USB_FRAME_SEQUENCE));
-                }
-                USB_FRAME_SIZE = 0;
-                USB_FRAME_RECEIVED = 0;
-                USB_DISCARD_FRAME = false;
+                finishUsbFrame();
+            } else if (USB_FRAME_RECEIVED == USB_CHUNK_END) {
+                usbRequestChunk();
             }
             continue;
         }
@@ -449,14 +573,18 @@ static void pollUsbFrameTransport()
             USB_COMMAND_LENGTH = 0;
         }
     }
-    if (USB_RECEIVING_FRAME && millis() - USB_FRAME_LAST_BYTE_MS > 15000) {
+    if (!USB_RECEIVING_FRAME) {
+        return;
+    }
+    const unsigned long now = millis();
+    if (now - USB_CHUNK_REQUEST_MS > USB_CHUNK_TIMEOUT_MS) {
+        Debug.println("USB frame timed out");
         USB_RECEIVING_FRAME = false;
-        STATE.artPatchReceiving = false;
-        Serial.printf("INKTF_USB_ACK %lu FAIL\n",
-                      static_cast<unsigned long>(USB_FRAME_SEQUENCE));
-        USB_FRAME_SIZE = 0;
-        USB_FRAME_RECEIVED = 0;
-        USB_DISCARD_FRAME = false;
+        usbFrameAck(USB_FRAME_SEQUENCE, false);
+    } else if (USB_FRAME_RECEIVED == USB_CHUNK_START &&
+               now - USB_READY_SENT_MS > USB_READY_RESEND_MS) {
+        // the host ignores this if it already sent the chunk
+        usbSendReady();
     }
 }
 #endif
@@ -474,6 +602,7 @@ class ServerCallbacks : public NimBLEServerCallbacks
         // we don't want any other devices to see us once we are connected
         // to a host
         NimBLEDevice::stopAdvertising();
+        std::lock_guard<std::mutex> lock(STATE_LOCK);
         STATE.connected = true;
     }
 
@@ -484,6 +613,7 @@ class ServerCallbacks : public NimBLEServerCallbacks
         // connected count appears to be updated after this callback is
         // triggered, so the count will be at least 1 higher than reality
         if (server->getConnectedCount() <= 1) {
+            std::lock_guard<std::mutex> lock(STATE_LOCK);
             if (STATE.connected) {
                 DISP_DEBOUNCE = 100;
             }
@@ -499,6 +629,7 @@ class StatusLineCallbacks : public NimBLECharacteristicCallbacks
     {
         std::string value = characteristic->getValue();
         auto uuid = characteristic->getUUID();
+        std::lock_guard<std::mutex> lock(STATE_LOCK);
         if (uuid == TOPLINE_UUID && STATE.topLine != value) {
             STATE.topLine = value;
         } else if (uuid == MIDLINE_UUID && STATE.midLine != value) {
@@ -530,6 +661,14 @@ class KeyValCallbacks : public NimBLECharacteristicCallbacks
         Msg msg;
         if (value.length() == sizeof(Msg)) {
             memcpy(&msg, value.data(), sizeof(Msg));
+            // multi-byte characters can make the host fill these to the last byte
+            msg.key[sizeof(msg.key) - 1] = '\0';
+            msg.val[sizeof(msg.val) - 1] = '\0';
+            std::lock_guard<std::mutex> lock(STATE_LOCK);
+            if (msg.index >= STATE.keyvals.size()) {
+                Debug.println("ignoring keyval write for unknown index");
+                return;
+            }
             STATE.keyvals[msg.index].key = msg.key;
             STATE.keyvals[msg.index].val = msg.val;
         } else {
@@ -554,8 +693,11 @@ class VectorCallbacks : public NimBLECharacteristicCallbacks
     {
         std::string value = characteristic->getValue();
         Msg msg;
-        if (value.length() >= 2) {
-            memcpy(&msg, value.data(), sizeof(Msg));
+        // only the points in use are sent, so the message is usually shorter than Msg
+        const size_t header = offsetof(Msg, values);
+        if (value.length() >= header && value.length() <= sizeof(Msg)) {
+            memcpy(&msg, value.data(), value.length());
+            const size_t count = std::min<size_t>(msg.count, value.length() - header);
             Debug.print("got vector for index (");
             Debug.print(msg.index);
             Debug.print(") with ");
@@ -564,10 +706,15 @@ class VectorCallbacks : public NimBLECharacteristicCallbacks
             Debug.print(msg.minVal);
             Debug.print(", max ");
             Debug.println(msg.maxVal);
+            std::lock_guard<std::mutex> lock(STATE_LOCK);
+            if (msg.index >= STATE.sparks.size()) {
+                Debug.println("ignoring vector write for unknown index");
+                return;
+            }
             STATE.sparks[msg.index].clear();
             STATE.sparks[msg.index].yMin = msg.minVal;
             STATE.sparks[msg.index].yMax = msg.maxVal;
-            for (int i = 0; i < msg.count; i += 2) {
+            for (size_t i = 0; i + 1 < count; i += 2) {
                 STATE.sparks[msg.index].points.emplace_back(msg.values[i] / 255.0,
                                                             msg.values[i + 1] / 255.0);
             }
@@ -598,6 +745,12 @@ class ArtworkCallbacks : public NimBLECharacteristicCallbacks
             return;
         }
         const uint8_t *data = (const uint8_t *)value.data();
+#if defined(INKTERFACE_LCD5B)
+        if (data[0] == 0x04 || data[0] == 0x07) {
+            waitForFrameDrawn();
+        }
+#endif
+        std::lock_guard<std::mutex> lock(STATE_LOCK);
         switch (data[0]) {
         case 0x00: {
             if (value.length() < 5) {
@@ -634,7 +787,7 @@ class ArtworkCallbacks : public NimBLECharacteristicCallbacks
                 Debug.println("ignoring artwork data before a begin message");
                 return;
             }
-            if (offset + len > ART_BUFFER_SIZE) {
+            if (len > ART_BUFFER_SIZE || offset > ART_BUFFER_SIZE - len) {
                 Debug.println("rejecting artwork data past end of buffer");
                 return;
             }
@@ -642,7 +795,9 @@ class ArtworkCallbacks : public NimBLECharacteristicCallbacks
             break;
         }
         case 0x02: {
-            if (STATE.artWidth == 0 || STATE.artHeight == 0) {
+            // a JPEG or tile frame leaves dimensions behind that are too big for ART_BUFFER
+            if (ART_BUFFER == nullptr || STATE.artWidth == 0 || STATE.artHeight == 0 ||
+                STATE.artWidth > ART_MAX_WIDTH || STATE.artHeight > ART_MAX_HEIGHT) {
                 Debug.println("ignoring artwork show, no frame uploaded");
                 return;
             }
@@ -736,6 +891,7 @@ class ArtworkCallbacks : public NimBLECharacteristicCallbacks
             STATE.artPatchReceiving = false;
             STATE.artMode = true;
             Debug.println("showing full-color JPEG artwork frame");
+            ++FRAMES_SHOWN;
             DISP_DEBOUNCE = 100;
             break;
         }
@@ -825,6 +981,7 @@ class ArtworkCallbacks : public NimBLECharacteristicCallbacks
             STATE.artPatchMode = true;
             STATE.artJpegMode = false;
             STATE.artMode = true;
+            ++FRAMES_SHOWN;
             DISP_DEBOUNCE = 100;
             break;
         }
@@ -867,7 +1024,9 @@ class FlushCallbacks : public NimBLECharacteristicCallbacks
 { // {{{
     void onWrite(NimBLECharacteristic *characteristic, NimBLEConnInfo &conn) override
     {
-        STATE.hostMsg = characteristic->getValue();
+        std::string value = characteristic->getValue();
+        std::lock_guard<std::mutex> lock(STATE_LOCK);
+        STATE.hostMsg = value;
         DISP_DEBOUNCE = 100;
     }
 } FLUSH_CALLBACKS; // }}}
@@ -998,6 +1157,14 @@ static void runLcdAnimationTest()
 
 void setup()
 { // {{{
+#if defined(INKTERFACE_LCD5B)
+    // The log goes out over USB. With a computer attached but nothing reading it, every line would
+    // block for up to two seconds once the default buffer is full, which stalls drawing and BLE.
+    // Drop lines nobody reads instead.
+    Serial.setRxBufferSize(USB_RX_BUFFER_SIZE);
+    Serial.setTxBufferSize(1024);
+    Serial.setTxTimeoutMs(0);
+#endif
     Serial.begin(115200);
 #if defined(INKTERFACE_LCD5B)
     Wire.begin(8, 9);
@@ -1120,6 +1287,23 @@ void setup()
 #endif
 } // }}}
 
+// Counts the redraw debounce down, returns true once when a redraw is due.
+static bool redrawDue(unsigned long delta)
+{ // {{{
+    std::lock_guard<std::mutex> lock(STATE_LOCK);
+    if (DISP_DEBOUNCE == 0) {
+        return false;
+    }
+    if (DISP_DEBOUNCE > delta) {
+        DISP_DEBOUNCE -= delta;
+        return false;
+    }
+    DISP_DEBOUNCE = 0;
+    // Keep the currently presented frame stable while the host is staging
+    // a set of tiles; TILE_SHOW schedules one atomic framebuffer swap.
+    return !STATE.artPatchReceiving;
+} // }}}
+
 void loop()
 { // {{{
 #if defined(INKTERFACE_LCD5B) && defined(LCD5B_ANIMATION_TEST)
@@ -1180,6 +1364,7 @@ void loop()
             Debug.println(" V");
             std::stringstream line;
             line << std::fixed << std::setprecision(2) << battv << " V";
+            std::lock_guard<std::mutex> lock(STATE_LOCK);
             STATE.battLine = line.str();
             DISP_DEBOUNCE = 10;
         }
@@ -1190,11 +1375,14 @@ void loop()
     // mistaken for a drained battery
     if (MAXLIPO_PRESENT && last_battv < BATT_MINV) {
         Debug.println("drawing low battery message");
-        DISP_DEBOUNCE = 0;
         beginDisplay();
         MF_DISPLAY.clearBuffer();
         MF_DISPLAY.fillScreen(BG_COLOR);
-        drawLowBatt();
+        {
+            std::lock_guard<std::mutex> lock(STATE_LOCK);
+            DISP_DEBOUNCE = 0;
+            drawLowBatt();
+        }
         MF_DISPLAY.display();
         MF_DISPLAY.powerDown();
         Debug.println("going into deep sleep");
@@ -1203,15 +1391,8 @@ void loop()
         goto loop_end;
     }
 
-    if (DISP_DEBOUNCE > 0 && DISP_DEBOUNCE > delta) {
-        DISP_DEBOUNCE -= delta;
-    } else if (DISP_DEBOUNCE > 0 && STATE.artPatchReceiving) {
-        // Keep the currently presented frame stable while the host is staging
-        // a set of tiles; TILE_SHOW schedules one atomic framebuffer swap.
-        DISP_DEBOUNCE = 0;
-    } else if (DISP_DEBOUNCE > 0) {
+    if (redrawDue(delta)) {
         Debug.println("drawing to display");
-        DISP_DEBOUNCE = 0;
 #if defined(INKTERFACE_LCD5B)
         const uint32_t updateStartUs = micros();
         uint32_t compositionUs = 0;
@@ -1219,15 +1400,26 @@ void loop()
         beginDisplay();
         bool hostFramePresented = false;
 #if defined(INKTERFACE_LCD5B)
-        if (STATE.artMode && STATE.artPatchMode) {
+        bool patchFrame = false;
+        bool jpegFrame = false;
+        uint32_t jpegSize = 0;
+        uint32_t frameNumber = 0;
+        {
+            std::lock_guard<std::mutex> lock(STATE_LOCK);
+            frameNumber = FRAMES_SHOWN;
+            patchFrame = STATE.artMode && STATE.artPatchMode;
+            jpegFrame = STATE.artMode && !patchFrame && STATE.artJpegMode;
+            jpegSize = STATE.artJpegSize;
+        }
+        if (patchFrame) {
             hostFramePresented = MF_DISPLAY.displayRgb565(
                 ART_PATCH_BUFFER, static_cast<size_t>(LCD5B_WIDTH) * LCD5B_HEIGHT);
-        } else if (STATE.artMode && STATE.artJpegMode) {
-            hostFramePresented = MF_DISPLAY.displayJpeg(ART_JPEG_BUFFER, STATE.artJpegSize);
+        } else if (jpegFrame) {
+            hostFramePresented = MF_DISPLAY.displayJpeg(ART_JPEG_BUFFER, jpegSize);
         }
-        if (STATE.artMode && !hostFramePresented &&
-            (STATE.artPatchMode || STATE.artJpegMode)) {
+        if (!hostFramePresented && (patchFrame || jpegFrame)) {
             Debug.println("failed to present host-rendered frame; showing telemetry");
+            std::lock_guard<std::mutex> lock(STATE_LOCK);
             STATE.artMode = false;
             STATE.artJpegMode = false;
             STATE.artPatchMode = false;
@@ -1236,10 +1428,13 @@ void loop()
         if (!hostFramePresented) {
             MF_DISPLAY.clearBuffer();
             MF_DISPLAY.fillScreen(BG_COLOR);
-            if (STATE.artMode && !STATE.artJpegMode && !STATE.artPatchMode) {
-                drawArt();
-            } else {
-                drawStatic();
+            {
+                std::lock_guard<std::mutex> lock(STATE_LOCK);
+                if (STATE.artMode && !STATE.artJpegMode && !STATE.artPatchMode) {
+                    drawArt();
+                } else {
+                    drawStatic();
+                }
             }
 #if defined(INKTERFACE_LCD5B)
             compositionUs = micros() - updateStartUs;
@@ -1247,6 +1442,10 @@ void loop()
             MF_DISPLAY.display();
         }
 #if defined(INKTERFACE_LCD5B)
+        {
+            std::lock_guard<std::mutex> lock(STATE_LOCK);
+            FRAMES_DRAWN = frameNumber;
+        }
         const uint32_t totalUs = micros() - updateStartUs;
         if (hostFramePresented) {
             const uint32_t renderUs = MF_DISPLAY.lastRasterUs();
@@ -1262,10 +1461,7 @@ void loop()
         MF_DISPLAY.powerDown();
 #if defined(INKTERFACE_LCD5B)
         if (USB_FRAME_ACK_PENDING) {
-            USB_FRAME_ACK_SUCCESS = hostFramePresented;
-            Serial.printf("INKTF_USB_ACK %lu %s\n",
-                          static_cast<unsigned long>(USB_FRAME_ACK_SEQUENCE),
-                          USB_FRAME_ACK_SUCCESS ? "OK" : "FAIL");
+            usbFrameAck(USB_FRAME_ACK_SEQUENCE, hostFramePresented);
             USB_FRAME_ACK_PENDING = false;
         }
 #endif
@@ -1282,7 +1478,11 @@ void loop()
 
 loop_end:
     LAST_MS = now;
+#if defined(INKTERFACE_LCD5B)
+    delay(USB_RECEIVING_FRAME ? 1 : 10);
+#else
     delay(10);
+#endif
 } // }}}
 
 void drawText(const char *text, const int16_t &x = -1, const int16_t &y = -1,

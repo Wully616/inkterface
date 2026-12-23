@@ -99,7 +99,6 @@ class UsbFrameTransport final : public QObject, public FrameTransport
     void handlePingResponseTimeout();
     void handleRetryTimer();
     void handleFrameTimeout();
-    void handleBytesWritten(qint64 bytes);
 
   private:
     void beginProbeCycle();
@@ -108,7 +107,7 @@ class UsbFrameTransport final : public QObject, public FrameTransport
     void sendHello();
     void processLine(const QByteArray &line);
     void sendFrameNow(const PanelFrame &frame);
-    void pumpWriteBuffer();
+    void sendChunk(const QList<QByteArray> &request);
     void finishFrame(bool success);
 
     QSerialPort *m_port = nullptr;
@@ -120,19 +119,25 @@ class UsbFrameTransport final : public QObject, public FrameTransport
     QTimer m_frameTimer;
     QList<QSerialPortInfo> m_candidates;
     QByteArray m_readBuffer;
-    QByteArray m_writeBuffer;
     QString m_expectedPanelName;
     PanelFrame m_inFlightFrame;
     PanelFrame m_pendingFrame;
-    qsizetype m_writeOffset = 0;
+    // what's on the panel, to work out which tiles changed
+    PanelFrame m_displayedFrame;
+    // the frame in flight as sent: a JPEG or a list of tiles
+    QByteArray m_inFlightPayload;
+    // how much of the frame in flight the panel has asked for and been sent
+    qsizetype m_sentSize = 0;
     int m_candidateIndex = 0;
     quint32 m_nextSequence = 1;
     quint32 m_inFlightSequence = 0;
     int m_retryCount = 0;
+    int m_failedFrames = 0;
     bool m_connected = false;
     bool m_ready = false;
     bool m_inFlight = false;
     bool m_hasPendingFrame = false;
+    bool m_hasDisplayedFrame = false;
     bool m_retryPending = false;
 };
 
