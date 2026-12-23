@@ -1,9 +1,11 @@
 #ifndef STEAM_HPP
 #define STEAM_HPP
 
+#include <QDateTime>
 #include <QFile>
 #include <QNetworkAccessManager>
 #include <QObject>
+#include <QStringList>
 #include <QTimer>
 
 namespace steam
@@ -75,9 +77,24 @@ class Steam : public QObject
     QMap<QString, QPair<int, int>> m_achievementCache;
 
     App m_runningApp;
-    // consecutive polls where registry.vdf disagreed with m_runningApp; we
+    // one entry per game process the console log says is running, in the order
+    // the games were started; the last one is the game we show
+    QStringList m_liveApps;
+    // time of the last console log line that changed m_liveApps
+    QDateTime m_lastLogEvent;
+    // the last RunningAppID seen in registry.vdf, and whether it changed after
+    // the console log did. Steam can leave an old value there for a long time
+    // (e.g. after a suspend), so it only gets a say while it is the newer one
+    QString m_regApp;
+    bool m_regIsNewer = false;
+    // consecutive polls where registry.vdf disagreed with m_liveApps; we
     // only trust the registry after a few in a row to avoid launch-time races
     int m_regDisagreeStreak = 0;
+
+    static QString registryPath();
+    bool openConsoleLog();
+    void appProcessStarted(const QString &appid);
+    void setRunningApp(const QString &appid);
 
     // walks nested QVariantMaps by key, matching keys case-insensitively
     // since valve's VDF files are inconsistent about casing

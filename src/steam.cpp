@@ -2,6 +2,7 @@
 
 #include <QDebug>
 #include <QDir>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkReply>
@@ -353,12 +354,17 @@ QString Steam::parseVDF(const QByteArray &data, QVariantMap &output)
     return {};
 }
 
+QString Steam::registryPath()
+{
+    // This lives alongside the .steam dir, not inside the steam install dir.
+    return QDir::homePath() + u"/.steam/registry.vdf"_s;
+}
+
 QString Steam::runningAppId()
 {
     // Steam records the currently running app under
     // HKCU/Software/Valve/Steam/RunningAppID in registry.vdf ("0" when idle).
-    // This lives alongside the .steam dir, not inside the steam install dir.
-    const QString path = QDir::homePath() + u"/.steam/registry.vdf"_s;
+    const QString path = registryPath();
     if (!QFile::exists(path)) {
         return {};
     }
@@ -374,6 +380,58 @@ QString Steam::runningAppId()
     return v.toString();
 }
 
+// pulls the app id out of a "Game process added : AppID 736260 ..." line
+static QString loggedAppId(const QByteArray &line)
+{
+    const qsizetype start = line.indexOf(": AppID ") + 8;
+    return QString::fromLatin1(line.mid(start, line.indexOf(' ', start) - start)).trimmed();
+}
+
+bool Steam::openConsoleLog()
+{
+    auto log = new QFile(steamDir() + "/logs/console_log.txt", this);
+    if (!log->open(QFile::ReadOnly)) {
+        qDebug() << "Failed to open console_log.txt!";
+        log->deleteLater();
+        return false;
+    }
+    if (m_consoleLog) {
+        m_consoleLog->deleteLater();
+    }
+    m_consoleLog = log;
+    return true;
+}
+
+void Steam::appProcessStarted(const QString &appid)
+{
+    const qsizetype last = m_liveApps.lastIndexOf(appid);
+    if (last >= 0) {
+        // another process of a game that's already running, it keeps its place
+        m_liveApps.insert(last, appid);
+    } else if (appid == u"250820"_s) {
+        // SteamVR often starts after the game that needs it, never let it take over
+        m_liveApps.prepend(appid);
+    } else {
+        m_liveApps.append(appid);
+    }
+}
+
+void Steam::setRunningApp(const QString &appid)
+{
+    if (appid == m_runningApp.appid) {
+        return;
+    }
+    const QString previous = m_runningApp.appid;
+    qDebug() << "running app changed from" << previous << "to" << appid;
+    m_runningApp.clear();
+    m_runningApp.appid = appid;
+    if (appid.isEmpty()) {
+        getAppDetails(previous, false, true);
+    } else {
+        getAppDetails(appid, true, false);
+    }
+}
+
 void Steam::watchConsoleLog(bool start)
 {
     if (!start && (m_consoleLog == nullptr || !m_consoleLog->isOpen())) {
@@ -382,13 +440,7 @@ void Steam::watchConsoleLog(bool start)
         }
         return;
     } else if (m_consoleLog == nullptr || !m_consoleLog->isOpen()) {
-        if (m_consoleLog) {
-            m_consoleLog->deleteLater();
-        }
-        m_consoleLog = new QFile(this);
-        m_consoleLog->setFileName(steamDir() + "/logs/console_log.txt");
-        if (!m_consoleLog->open(QFile::ReadOnly)) {
-            qDebug() << "Failed to open console_log.txt!";
+        if (!openConsoleLog()) {
             return;
         }
         if (!m_consoleTimer) {
@@ -400,60 +452,79 @@ void Steam::watchConsoleLog(bool start)
         m_consoleTimer->start();
     }
 
-    QString lastAppId;
-    bool appChanged = false;
+    // Count processes rather than matching their ids: a game can have several,
+    // and the id often changes between its "added" and "removed" lines.
+    QByteArray lastEvent;
     while (!m_consoleLog->atEnd()) {
-        auto line = m_consoleLog->readLine();
-        if (line.contains("] Game process added")) {
-            line.slice(line.indexOf(": AppID ") + 8);
-            line.truncate(line.indexOf(" "));
-            qDebug() << "saw start for:" << line;
-            if (line != m_runningApp.appid) {
-                lastAppId = line;
-                m_runningApp.clear();
-                m_runningApp.appid = line;
-                appChanged = true;
-            }
-        } else if (line.contains("] Game process removed")) {
-            line.slice(line.indexOf(": AppID ") + 8);
-            line.truncate(line.indexOf(" "));
-            if (line == m_runningApp.appid) {
-                qDebug() << "saw stop for:" << line;
-                lastAppId = line;
-                m_runningApp.clear();
-                appChanged = true;
-            }
+        const qint64 lineStart = m_consoleLog->pos();
+        const QByteArray line = m_consoleLog->readLine();
+        if (!line.endsWith('\n')) {
+            // Steam is still writing this line, read it again on the next poll
+            m_consoleLog->seek(lineStart);
+            break;
         }
+        if (line.contains("] Game process added")) {
+            appProcessStarted(loggedAppId(line));
+        } else if (line.contains("] Game process removed")) {
+            const qsizetype last = m_liveApps.lastIndexOf(loggedAppId(line));
+            if (last < 0) {
+                continue;
+            }
+            m_liveApps.removeAt(last);
+        } else if (line.contains("] Client version: ")) {
+            // Steam just started, nothing it launched earlier is still running
+            m_liveApps.clear();
+        } else {
+            continue;
+        }
+        lastEvent = line;
     }
-    if (appChanged) {
-        getAppDetails(lastAppId, !m_runningApp.appid.isEmpty(),
-                      m_runningApp.appid.isEmpty() && !lastAppId.isEmpty());
+    if (!lastEvent.isEmpty()) {
+        m_lastLogEvent = QDateTime::fromString(QString::fromLatin1(lastEvent.mid(1, 19)),
+                                               u"yyyy-MM-dd HH:mm:ss"_s);
+        m_regIsNewer = false;
     }
 
-    // Authoritative cross-check against registry.vdf so a missed console-log
-    // line (e.g. a SteamOS format change) can't leave us stuck believing a
-    // game is running - the symptom behind the box-art-stuck-after-quit bug.
+    // Steam moves on to a new console_log.txt now and then, even mid-session,
+    // while we would keep reading the old one. The new one starts out shorter
+    // than what we've already read.
+    if (QFileInfo(m_consoleLog->fileName()).size() < m_consoleLog->pos()) {
+        qDebug() << "console_log.txt was replaced, opening the new one";
+        openConsoleLog();
+    }
+
+    // Cross-check against registry.vdf so a missed console-log line (e.g. a
+    // SteamOS format change) can't leave us stuck believing a game is running -
+    // the symptom behind the box-art-stuck-after-quit bug.
     const QString regRaw = runningAppId();
     if (!regRaw.isNull()) {
         const QString reg = regRaw.isEmpty() ? u"0"_s : regRaw;
-        const QString cur = m_runningApp.appid.isEmpty() ? u"0"_s : m_runningApp.appid;
-        if (reg == cur) {
+        if (m_regApp.isNull()) {
+            // first look, all we can go on is which of the two was written last
+            m_regIsNewer = !m_lastLogEvent.isValid() ||
+                           QFileInfo(registryPath()).lastModified() > m_lastLogEvent.addSecs(1);
+        } else if (reg != m_regApp && lastEvent.isEmpty()) {
+            m_regIsNewer = true;
+        }
+        m_regApp = reg;
+
+        const bool agrees = reg == u"0"_s ? m_liveApps.isEmpty() : m_liveApps.contains(reg);
+        if (agrees || !m_regIsNewer) {
             m_regDisagreeStreak = 0;
         } else if (++m_regDisagreeStreak >= 3) {
             m_regDisagreeStreak = 0;
             if (reg == u"0"_s) {
-                qDebug() << "registry.vdf shows no running app, clearing stuck" << cur;
-                const QString stopped = m_runningApp.appid;
-                m_runningApp.clear();
-                getAppDetails(stopped, false, true);
+                qDebug() << "registry.vdf shows no running app, clearing stuck" << m_liveApps;
+                m_liveApps.clear();
             } else {
-                qDebug() << "registry.vdf shows running app" << reg << "adopting over" << cur;
-                m_runningApp.clear();
-                m_runningApp.appid = reg;
-                getAppDetails(reg, true, false);
+                qDebug() << "registry.vdf shows running app" << reg << "adopting over"
+                         << m_liveApps;
+                appProcessStarted(reg);
             }
         }
     }
+
+    setRunningApp(m_liveApps.isEmpty() ? QString() : m_liveApps.last());
 
     // "[2025-10-06 12:19:18] CAPIJobRequestUserStats - Server response failed 2\r\n"
     // "[2025-10-06 12:19:35] GameAction [AppID 736260, ActionID 1] : LaunchApp changed task to RunningInstallScript with \"\"\r\n"
@@ -538,31 +609,31 @@ void Steam::getAppDetails(QString appid, bool emit_start, bool emit_stop)
 void Steam::appDetailsReply(QString appid, bool emit_start, bool emit_stop)
 {
     QNetworkReply *reply = qobject_cast<QNetworkReply *>(QObject::sender());
+    // starts and stops still get announced without a name, otherwise the panel
+    // would stay on the previous game
+    App details = {.appid = appid, .name = {}};
     if (!reply->isOpen() || reply->error() != QNetworkReply::NoError) {
         QString message = reply->errorString();
         qWarning() << "Getting app details failed:" << message;
-        return;
-    }
-    QJsonObject response = QJsonDocument::fromJson(reply->readAll()).object();
-    response = response.value(appid).toObject();
-    if (!response.value("success").toBool()) {
-        qWarning() << "Steam rejected app details query:" << response;
-        return;
+    } else {
+        QJsonObject response = QJsonDocument::fromJson(reply->readAll()).object();
+        response = response.value(appid).toObject();
+        if (response.value("success").toBool()) {
+            details.name = response.value("data").toObject().value("name").toString();
+            m_appCache[appid] = details;
+        } else {
+            qWarning() << "Steam rejected app details query:" << response;
+        }
     }
 
-    m_appCache[appid] = {
-        .appid = appid,
-        .name = response.value("data").toObject().value("name").toString(),
-    };
-    if (emit_start) {
-        m_runningApp.appid = appid;
-        m_runningApp.name = m_appCache[appid].name;
-        emit appStarted(m_appCache[appid]);
-    } else if (emit_stop) {
-        m_runningApp.clear();
-        emit appStopped(m_appCache[appid]);
-    } else {
-        emit appDetails(m_appCache[appid]);
+    // the user may have quit or switched games while we waited for this
+    if (emit_start && m_runningApp.appid == appid) {
+        m_runningApp.name = details.name;
+        emit appStarted(details);
+    } else if (emit_stop && m_runningApp.appid.isEmpty()) {
+        emit appStopped(details);
+    } else if (!emit_start && !emit_stop && !details.name.isEmpty()) {
+        emit appDetails(details);
     }
 }
 
