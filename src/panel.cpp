@@ -284,6 +284,21 @@ void Panel::writeLine(const QUuid &uuid, const QString &value)
     }
 }
 
+// Packs text into a zero-padded field of exactly `size` bytes. The last byte is always zero, and
+// text that is too long is cut between characters rather than in the middle of one.
+static QByteArray packText(const QString &text, qsizetype size)
+{
+    QByteArray utf8 = text.toUtf8();
+    if (utf8.size() >= size) {
+        qsizetype end = size - 1;
+        while (end > 0 && (static_cast<uchar>(utf8.at(end)) & 0xC0) == 0x80) {
+            --end;
+        }
+        utf8.truncate(end);
+    }
+    return utf8.leftJustified(size, '\0');
+}
+
 void Panel::writeKeyVal(const uint8_t &index, const QString &key, const QString &value)
 {
     if (!m_service || m_service->state() != QLowEnergyService::RemoteServiceDiscovered) {
@@ -295,9 +310,11 @@ void Panel::writeKeyVal(const uint8_t &index, const QString &key, const QString 
         QDataStream s(&ba, QDataStream::WriteOnly);
         s.setByteOrder(QDataStream::ByteOrder(QSysInfo::ByteOrder));
 
+        const QByteArray keyField = packText(key, 32);
+        const QByteArray valueField = packText(value, 32);
         s << index;
-        s.writeRawData(key.left(31).toStdString().c_str(), 32);
-        s.writeRawData(value.left(31).toStdString().c_str(), 32);
+        s.writeRawData(keyField.constData(), keyField.size());
+        s.writeRawData(valueField.constData(), valueField.size());
         m_service->writeCharacteristic(c, ba);
     }
 }
